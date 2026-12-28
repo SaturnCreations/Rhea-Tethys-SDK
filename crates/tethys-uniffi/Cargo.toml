@@ -1,0 +1,23 @@
+[package]
+name = "tethys-uniffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UniFFI bindings wrapper for the official tethys-client crate."
+
+[lints]
+workspace = true
+
+[lib]
+name = "tethys_uniffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tethys-client.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
