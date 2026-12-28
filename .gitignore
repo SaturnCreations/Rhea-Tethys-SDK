@@ -1,5 +1,6 @@
 /target/
 /generated/
+/go/lib/
 .directory
 __pycache__/
 *.py[cod]
