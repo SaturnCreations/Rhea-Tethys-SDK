@@ -1,0 +1,19 @@
+[package]
+name = "sdk-uniffi-bindgen-go"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UniFFI Go bindings generator CLI powered by NordSecurity/uniffi-bindgen-go."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "uniffi-bindgen-go"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+nord-uniffi-bindgen-go = { package = "uniffi-bindgen-go", git = "https://github.com/NordSecurity/uniffi-bindgen-go.git", tag = "v0.7.1+v0.31.0" }

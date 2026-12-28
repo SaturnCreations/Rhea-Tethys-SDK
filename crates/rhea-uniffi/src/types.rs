@@ -1,7 +1,7 @@
 use rhea_client::{
-    BatchResult, DamagedChunkInfo, DownloadOptions, DownloadReport, FindPage, GcSweepReport,
-    ManifestInfo, PoolHealth, PoolStats, ReadOnlyPartInfo, ReplicaHealth, ReplicationHealth,
-    ServerHealth, StepResult, StoreHealth, UploadOptions, UploadReport,
+    BatchResult, ChunkUploadAck, DamagedChunkInfo, DownloadOptions, DownloadReport, FindPage,
+    GcSweepReport, ManifestInfo, PoolHealth, PoolStats, ReadOnlyPartInfo, ReplicaHealth,
+    ReplicationHealth, ServerHealth, StepResult, StoreHealth, UploadOptions, UploadReport,
 };
 use serde::Serialize;
 
@@ -172,6 +172,26 @@ impl RheaUploadOptions {
             opts = opts.with_expected_content_blake3(digest);
         }
         Ok(opts)
+    }
+}
+
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+pub struct RheaChunkUploadAck {
+    pub seq: u64,
+    pub digest_hex: String,
+    pub len: u64,
+    pub deduplicated: bool,
+}
+
+impl From<ChunkUploadAck> for RheaChunkUploadAck {
+    fn from(ack: ChunkUploadAck) -> Self {
+        Self {
+            seq: ack.seq,
+            digest_hex: hex::encode(ack.digest),
+            len: ack.len as u64,
+            deduplicated: ack.deduplicated,
+        }
     }
 }
 

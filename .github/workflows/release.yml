@@ -1,17 +1,235 @@
 name: Release (Linux)
 
+# Pull request para a main: compila, executa clippy + testes e empacota bindings sem publicar.
+# Run workflow (workflow_dispatch) na main: calcula a próxima versão semântica,
+#   atualiza Cargo.toml/Cargo.lock, cria commit chore(release): vX.Y.Z e tag anotada vX.Y.Z,
+#   faz push para main --tags e publica os pacotes Linux (x86_64 e aarch64) na GitHub Release
+#   dentro da mesma execução (sem depender de PAT externo).
+# Push de tag v*: publica a GitHub Release se ainda não existir.
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Incremento semântico da versão (patch, minor, major ou custom)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Versão semântica exata (ex.: 0.2.0) — obrigatória quando bump == custom"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RUST: "1.100"
 
 jobs:
+  prepare:
+    name: Preparar versão e tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.version.outputs.ref }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_release: ${{ steps.version.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calcular versão, atualizar manifestos e criar tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_CUSTOM: ${{ inputs.custom_version }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Dispare o workflow de release a partir da branch main (atual: $GITHUB_REF)."
+              exit 1
+            fi
+
+            latest_tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+            manifest_ver="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text()
+          m = re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          print(m.group(1) if m else "")
+          ')"
+
+            base_ver="${latest_tag#v}"
+            if [ -z "$base_ver" ]; then
+              base_ver="${manifest_ver:-0.0.0}"
+            fi
+
+            next_ver="$(python3 - "$base_ver" "$INPUT_BUMP" "$INPUT_CUSTOM" <<'PY'
+          import re, sys
+
+          base, bump, custom = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+          semver_re = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$")
+
+          if bump == "custom":
+              cand = custom[1:] if custom.startswith("v") else custom
+              if not cand:
+                  sys.exit("Informe custom_version quando bump == custom.")
+              if not semver_re.match(cand):
+                  sys.exit(f"Versão inválida: {cand!r} (esperado X.Y.Z ou X.Y.Z-pre).")
+              print(cand)
+          else:
+              m = semver_re.match(base)
+              if not m:
+                  sys.exit(f"Versão base inválida: {base!r}.")
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              if bump == "patch":
+                  patch += 1
+              elif bump == "minor":
+                  minor += 1
+                  patch = 0
+              elif bump == "major":
+                  major += 1
+                  minor = 0
+                  patch = 0
+              else:
+                  sys.exit(f"Bump desconhecido: {bump!r}.")
+              print(f"{major}.{minor}.{patch}")
+          PY
+            )"
+
+            tag="v${next_ver}"
+
+            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || [ -n "$(git ls-remote --tags origin "refs/tags/${tag}")" ]; then
+              echo "::error::A tag ${tag} já existe no repositório."
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/go/${tag}" >/dev/null || [ -n "$(git ls-remote --tags origin "refs/tags/go/${tag}")" ]; then
+              echo "::error::A tag go/${tag} já existe no repositório."
+              exit 1
+            fi
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              echo "::error::A GitHub Release ${tag} já existe e não será sobrescrita."
+              exit 1
+            fi
+
+            python3 - "$next_ver" <<'PY'
+          import pathlib, re, sys
+
+          next_ver = sys.argv[1]
+
+          cargo_toml = pathlib.Path("Cargo.toml")
+          text = cargo_toml.read_text()
+          updated, n = re.subn(
+              r'(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")',
+              rf'\g<1>{next_ver}\g<2>',
+              text,
+              count=1,
+              flags=re.M,
+          )
+          if n != 1:
+              sys.exit("Não foi possível atualizar version em [workspace.package] no Cargo.toml.")
+          cargo_toml.write_text(updated)
+
+          ws_crates = set()
+          for sub in pathlib.Path("crates").glob("*/Cargo.toml"):
+              m = re.search(r'^\s*name\s*=\s*"([^"]+)"', sub.read_text(), re.M)
+              if m:
+                  ws_crates.add(m.group(1))
+
+          lock_path = pathlib.Path("Cargo.lock")
+          if lock_path.exists():
+              parts = lock_path.read_text().split("\n[[package]]\n")
+              for i in range(1, len(parts)):
+                  blk = parts[i]
+                  if "\nsource = " in blk:
+                      continue
+                  nm = re.search(r'^name = "([^"]+)"', blk, re.M)
+                  if nm and nm.group(1) in ws_crates:
+                      parts[i] = re.sub(
+                          r'^version = "[^"]+"',
+                          f'version = "{next_ver}"',
+                          blk,
+                          count=1,
+                          flags=re.M,
+                      )
+              lock_path.write_text("\n[[package]]\n".join(parts))
+          PY
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): ${tag}"
+            fi
+            git tag -a "${tag}" -m "Release ${tag}"
+            git tag -a "go/${tag}" -m "Go module release ${tag}"
+            git push origin main --tags
+
+            {
+              echo "ref=${tag}"
+              echo "version=${next_ver}"
+              echo "tag=${tag}"
+              echo "should_release=true"
+            } >> "$GITHUB_OUTPUT"
+
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            manifest_ver="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text()
+          m = re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          print(m.group(1) if m else "")
+          ')"
+            case "$tag" in
+              "v$manifest_ver" | "v$manifest_ver"-*) ;;
+              *) echo "::error::A tag $tag não corresponde à versão $manifest_ver do Cargo.toml"; exit 1 ;;
+            esac
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              echo "::error::A GitHub Release ${tag} já existe e não será sobrescrita."
+              exit 1
+            fi
+            {
+              echo "ref=${tag}"
+              echo "version=${version}"
+              echo "tag=${tag}"
+              echo "should_release=true"
+            } >> "$GITHUB_OUTPUT"
+
+          else
+            {
+              echo "ref=${GITHUB_SHA}"
+              echo "version=${GITHUB_SHA:0:10}"
+              echo "tag="
+              echo "should_release=false"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -26,27 +244,33 @@ jobs:
       - name: Checkout Rhea-Tethys-SDK
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.ref }}
           path: Rhea-Tethys-SDK
 
       - name: Checkout Rhea (sibling repo)
         uses: actions/checkout@v4
         with:
           repository: SaturnCreations/Rhea
-          token: ${{ secrets.SDK_DEPS_TOKEN }}
+          token: ${{ secrets.SDK_DEPS_TOKEN || github.token }}
           path: Rhea
 
       - name: Checkout Tethys (sibling repo)
         uses: actions/checkout@v4
         with:
           repository: SaturnCreations/Tethys
-          token: ${{ secrets.SDK_DEPS_TOKEN }}
+          token: ${{ secrets.SDK_DEPS_TOKEN || github.token }}
           path: Tethys
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Instalar Rust toolchain
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component clippy --target "${{ matrix.target }}"
+          rustup default "$RUST"
+
+      - name: Instalar Go toolchain
+        uses: actions/setup-go@v5
         with:
-          targets: ${{ matrix.target }}
-          components: clippy
+          go-version: "1.24"
+          cache-dependency-path: Rhea-Tethys-SDK/go/go.mod
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -64,30 +288,26 @@ jobs:
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --target "${{ matrix.target }}" -p rhea-uniffi -p tethys-uniffi
-          cargo build --release -p uniffi-bindgen
-          rm -rf generated
-          mkdir -p generated/lib generated/python generated/kotlin generated/swift
-          cp "target/${{ matrix.target }}/release/librhea_uniffi.so" generated/lib/
-          cp "target/${{ matrix.target }}/release/libtethys_uniffi.so" generated/lib/
-          for lang in python kotlin swift; do
-            target/release/uniffi-bindgen generate \
-              --library "target/${{ matrix.target }}/release/librhea_uniffi.so" \
-              --language "$lang" \
-              --out-dir "generated/$lang"
-            target/release/uniffi-bindgen generate \
-              --library "target/${{ matrix.target }}/release/libtethys_uniffi.so" \
-              --language "$lang" \
-              --out-dir "generated/$lang"
-          done
-          cp generated/lib/*.so generated/python/
+          set -euo pipefail
+          ./scripts/generate-bindings.sh
+
+      - name: Test Go bindings (workspace and packaged release layout)
+        working-directory: Rhea-Tethys-SDK
+        run: |
+          set -euo pipefail
+          (cd go && go vet ./... && go test -v -count=1 ./...)
+          (cd generated/go && go vet ./... && go test -v -count=1 ./...)
 
       - name: Package artifact
         working-directory: Rhea-Tethys-SDK
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          ARCHIVE="rhea-tethys-sdk-${TAG}-${{ matrix.target }}.tar.gz"
-          tar -czf "${ARCHIVE}" -C generated lib python kotlin swift
+          set -euo pipefail
+          LABEL="${TAG:-$VERSION}"
+          ARCHIVE="rhea-tethys-sdk-${LABEL//\//-}-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C generated lib python kotlin swift go
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
       - name: Upload build artifact
@@ -99,24 +319,32 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: rhea-tethys-sdk-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
-        working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS
-
-      - name: Publish Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
-          generate_release_notes: true
+      - name: Criar GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::A GitHub Release $TAG já existe e não será sobrescrita."
+            exit 1
+          fi
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release create "$TAG" dist/* --verify-tag --generate-notes

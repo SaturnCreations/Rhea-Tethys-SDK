@@ -9,15 +9,18 @@ mod types;
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use rhea_client::{ArtifactDownloadStream, ArtifactUploader};
 use tokio::fs::File;
+use tokio::sync::Mutex;
 
 pub use config::{RheaConfig, RheaEndpoint};
 pub use error::{RheaError, RheaErrorLocation};
 pub use types::{
-    RheaBatchResult, RheaDamagedChunkInfo, RheaDownloadBytesResult, RheaDownloadOptions,
-    RheaDownloadReport, RheaFindPage, RheaGcSweepReport, RheaManifestInfo, RheaPoolHealth,
-    RheaPoolStats, RheaReadOnlyPartInfo, RheaReplicaHealth, RheaReplicationHealth,
+    RheaBatchResult, RheaChunkUploadAck, RheaDamagedChunkInfo, RheaDownloadBytesResult,
+    RheaDownloadOptions, RheaDownloadReport, RheaFindPage, RheaGcSweepReport, RheaManifestInfo,
+    RheaPoolHealth, RheaPoolStats, RheaReadOnlyPartInfo, RheaReplicaHealth, RheaReplicationHealth,
     RheaServerHealth, RheaStepResult, RheaStoreHealth, RheaUploadOptions, RheaUploadReport,
 };
 
@@ -252,9 +255,161 @@ impl RheaClient {
         Ok(RheaDownloadReport::from(report))
     }
 
+    /// Opens an incremental chunk-by-chunk streaming upload using constant `O(chunk_size)` memory
+    /// and per-chunk + manifest BLAKE3 verification.
+    pub fn open_upload(
+        &self,
+        artifact_id: String,
+        media_type: String,
+        options: Option<RheaUploadOptions>,
+    ) -> Result<Arc<RheaUploadStream>, RheaError> {
+        let opts = match options {
+            Some(opt) => opt.into_client_options()?,
+            None => rhea_client::UploadOptions::default(),
+        };
+        let uploader = runtime::block_on(self.inner.begin_upload(&artifact_id, &media_type, opts))??;
+        let chunk_size = u32::try_from(uploader.chunk_size()).unwrap_or(u32::MAX);
+        Ok(Arc::new(RheaUploadStream {
+            chunk_size,
+            bytes_sent: AtomicU64::new(0),
+            inner: Mutex::new(Some(uploader)),
+        }))
+    }
+
+    /// Opens an incremental chunk-by-chunk streaming download with per-range, per-chunk,
+    /// manifest, and full-content BLAKE3 verification.
+    pub fn open_download(
+        &self,
+        artifact_id: String,
+        version: u64,
+        options: Option<RheaDownloadOptions>,
+    ) -> Result<Arc<RheaDownloadStream>, RheaError> {
+        let opts = match options {
+            Some(opt) => opt.into_client_options()?,
+            None => rhea_client::DownloadOptions::default(),
+        };
+        let stream = runtime::block_on(
+            self.inner
+                .open_download_stream_with_options(&artifact_id, version, opts),
+        )??;
+        let manifest = RheaManifestInfo::from(stream.manifest().clone());
+        Ok(Arc::new(RheaDownloadStream {
+            manifest,
+            inner: Mutex::new(Some(stream)),
+        }))
+    }
+
     /// Gracefully closes idle connections and stops the background heartbeat task.
     pub fn close(&self) -> Result<(), RheaError> {
         runtime::block_on(self.inner.close())
+    }
+}
+
+/// Incremental streaming upload handle that verifies every chunk and the sealed manifest via BLAKE3.
+#[allow(unsafe_code)]
+#[derive(uniffi::Object)]
+pub struct RheaUploadStream {
+    chunk_size: u32,
+    bytes_sent: AtomicU64,
+    inner: Mutex<Option<ArtifactUploader>>,
+}
+
+#[allow(unsafe_code)]
+#[uniffi::export]
+impl RheaUploadStream {
+    /// Maximum negotiated chunk size in bytes for this upload stream.
+    pub fn chunk_size(&self) -> u32 {
+        self.chunk_size
+    }
+
+    /// Total payload bytes acknowledged by the server so far.
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Acquire)
+    }
+
+    /// Uploads a byte slice as one or more frame-sized chunks, verifying every server BLAKE3 ack.
+    pub fn write_chunk(&self, data: Vec<u8>) -> Result<Vec<RheaChunkUploadAck>, RheaError> {
+        let acks = runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let uploader = guard.as_mut().ok_or_else(|| RheaError::Transport {
+                message: "upload stream is already finished or closed".to_owned(),
+            })?;
+            let acks = uploader.write_chunk(&data).await.map_err(RheaError::from)?;
+            self.bytes_sent
+                .store(uploader.bytes_sent(), Ordering::Release);
+            Ok::<_, RheaError>(acks)
+        })??;
+        Ok(acks.into_iter().map(RheaChunkUploadAck::from).collect())
+    }
+
+    /// Seals the uploaded artifact on the server and verifies full content and manifest BLAKE3.
+    pub fn finish(&self) -> Result<RheaUploadReport, RheaError> {
+        let report = runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let uploader = guard.take().ok_or_else(|| RheaError::Transport {
+                message: "upload stream is already finished or closed".to_owned(),
+            })?;
+            let report = uploader.finish().await.map_err(RheaError::from)?;
+            self.bytes_sent.store(report.total_bytes, Ordering::Release);
+            Ok::<_, RheaError>(report)
+        })??;
+        Ok(RheaUploadReport::from(report))
+    }
+
+    /// Aborts an unfinished upload stream and releases its underlying pooled connection.
+    pub fn abort(&self) -> Result<(), RheaError> {
+        runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let _ = guard.take();
+        })
+    }
+}
+
+/// Incremental streaming download handle that verifies every chunk, manifest, and full content via BLAKE3.
+#[allow(unsafe_code)]
+#[derive(uniffi::Object)]
+pub struct RheaDownloadStream {
+    manifest: RheaManifestInfo,
+    inner: Mutex<Option<ArtifactDownloadStream>>,
+}
+
+#[allow(unsafe_code)]
+#[uniffi::export]
+impl RheaDownloadStream {
+    /// Returns the locally verified manifest metadata for this download stream.
+    pub fn manifest(&self) -> RheaManifestInfo {
+        self.manifest.clone()
+    }
+
+    /// Reads and verifies the next chunk, returning `None` once all chunks have been consumed.
+    pub fn next_chunk(&self) -> Result<Option<Vec<u8>>, RheaError> {
+        runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let stream = guard.as_mut().ok_or_else(|| RheaError::Transport {
+                message: "download stream is already finished or closed".to_owned(),
+            })?;
+            stream.next_chunk().await.map_err(RheaError::from)
+        })?
+    }
+
+    /// Verifies completion and returns the final download report after all chunks have been read.
+    pub fn finish(&self) -> Result<RheaDownloadReport, RheaError> {
+        let report = runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let stream = guard.take().ok_or_else(|| RheaError::Transport {
+                message: "download stream is already finished or closed".to_owned(),
+            })?;
+            stream.finish().map_err(RheaError::from)
+        })??;
+        Ok(RheaDownloadReport::from(report))
+    }
+
+    /// Releases the download stream immediately.
+    pub fn close(&self) -> Result<(), RheaError> {
+        runtime::block_on(async {
+            let mut guard = self.inner.lock().await;
+            let _ = guard.take();
+        })
     }
 }
 
