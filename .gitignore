@@ -1,0 +1,6 @@
+/target/
+/generated/
+.directory
+__pycache__/
+*.py[cod]
+.DS_Store

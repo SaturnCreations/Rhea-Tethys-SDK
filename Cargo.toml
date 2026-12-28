@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rhea-uniffi",
+    "crates/tethys-uniffi",
+    "crates/uniffi-bindgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["Saturn Creations"]
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+# Desenvolvimento local usando os repositórios irmãos:
+rhea-client = { path = "../Rhea/crates/rhea-client" }
+# CI/release via Git (substitua ou use patch conforme necessário):
+# rhea-client = { git = "https://github.com/SaturnCreations/Rhea.git", tag = "v0.1.0", package = "rhea-client" }
+
+tethys-client = { path = "../Tethys/crates/tethys-client" }
+# CI/release via Git (substitua ou use patch conforme necessário):
+# tethys-client = { git = "https://github.com/SaturnCreations/Tethys.git", tag = "v0.1.0", package = "tethys-client" }
+
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "fs", "io-util"] }
+uniffi = "0.33"
