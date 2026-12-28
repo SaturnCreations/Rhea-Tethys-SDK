@@ -125,6 +125,10 @@ jobs:
               echo "::error::A tag ${tag} já existe no repositório."
               exit 1
             fi
+            if git rev-parse -q --verify "refs/tags/go/${tag}" >/dev/null || [ -n "$(git ls-remote --tags origin "refs/tags/go/${tag}")" ]; then
+              echo "::error::A tag go/${tag} já existe no repositório."
+              exit 1
+            fi
             if gh release view "${tag}" >/dev/null 2>&1; then
               echo "::error::A GitHub Release ${tag} já existe e não será sobrescrita."
               exit 1
@@ -180,6 +184,7 @@ jobs:
               git commit -m "chore(release): ${tag}"
             fi
             git tag -a "${tag}" -m "Release ${tag}"
+            git tag -a "go/${tag}" -m "Go module release ${tag}"
             git push origin main --tags
 
             {
@@ -261,6 +266,12 @@ jobs:
           rustup toolchain install "$RUST" --profile minimal --component clippy --target "${{ matrix.target }}"
           rustup default "$RUST"
 
+      - name: Instalar Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: Rhea-Tethys-SDK/go/go.mod
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -279,9 +290,13 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/generate-bindings.sh
-          mkdir -p generated/lib
-          cp "target/${{ matrix.target }}/release/librhea_uniffi.so" generated/lib/
-          cp "target/${{ matrix.target }}/release/libtethys_uniffi.so" generated/lib/
+
+      - name: Test Go bindings (workspace and packaged release layout)
+        working-directory: Rhea-Tethys-SDK
+        run: |
+          set -euo pipefail
+          (cd go && go vet ./... && go test -v -count=1 ./...)
+          (cd generated/go && go vet ./... && go test -v -count=1 ./...)
 
       - name: Package artifact
         working-directory: Rhea-Tethys-SDK
@@ -292,11 +307,7 @@ jobs:
           set -euo pipefail
           LABEL="${TAG:-$VERSION}"
           ARCHIVE="rhea-tethys-sdk-${LABEL//\//-}-${{ matrix.target }}.tar.gz"
-          DIRS=(lib python kotlin swift)
-          if [ -d generated/go ]; then
-            DIRS+=(go)
-          fi
-          tar -czf "${ARCHIVE}" -C generated "${DIRS[@]}"
+          tar -czf "${ARCHIVE}" -C generated lib python kotlin swift go
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
       - name: Upload build artifact

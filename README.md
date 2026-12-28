@@ -16,7 +16,11 @@ Rhea-Tethys-SDK/
 │   ├── tethys-uniffi/          # Wrapper UniFFI fino (cdylib + rlib) sobre tethys-client
 │   ├── uniffi-bindgen/         # Gerador CLI de bindings (Python, Kotlin, Swift)
 │   └── uniffi-bindgen-go/      # Gerador CLI de bindings Go (`sdk-uniffi-bindgen-go`)
-├── go/                         # Módulo Go (`rhea/`, `tethys/`, `internal/`) ligado via cgo
+├── go/                         # Módulo Go oficial (cgo sobre .so Linux x86_64/aarch64)
+│   ├── go.mod                  # module github.com/SaturnCreations/Rhea-Tethys-SDK/go
+│   ├── internal/               # Bindings gerados pelo uniffi-bindgen-go + diretivas #cgo
+│   ├── rhea/                   # Pacote Go idiomático (RSL v2, streaming por arquivo e chunks)
+│   └── tethys/                 # Pacote Go idiomático (TSL v2, lotes atômicos, consultas)
 ├── scripts/
 │   └── generate-bindings.sh    # Build release + geração de bindings Go/Python/Kotlin/Swift + .so
 └── .github/workflows/
@@ -29,7 +33,7 @@ Rhea-Tethys-SDK/
 - **Runtime Tokio encapsulado:** cada wrapper mantém um runtime multi-thread próprio via `OnceLock`, permitindo chamadas transparentes a partir de linguagens síncronas ou assíncronas.
 - **Segurança de memória:** código próprio sem `unsafe` (`#![forbid(unsafe_code)]` em `uniffi-bindgen` e nos módulos `runtime.rs`; `#![deny(unsafe_code)]` nos crates UniFFI com `#[allow(unsafe_code)]` restrito apenas aos pontos de expansão de macros do `uniffi`).
 - **Erros tipados:** `RheaError` e `TethysError` mapeiam `ClientError` sem vazar tipos internos do Rust.
-- **Streaming para arquivos grandes (Rhea):** `upload_file` e `download_file` recebem apenas `path: String` e fazem *streaming* via `tokio::fs::File` com verificação **BLAKE3** ponta a ponta, sem carregar o arquivo inteiro na fronteira FFI.
+- **Streaming para arquivos grandes (Rhea):** `upload_file` e `download_file` recebem apenas `path: String` e fazem *streaming* em disco via `tokio::fs::File` (zero cópia de payload pela fronteira FFI/`cgo`), e `open_upload` / `open_download` (expostos em Go como `UploadReader` / `DownloadWriter`) permitem *streaming* incremental em chunks com memória constante `O(chunk_size)` e verificação **BLAKE3** ponta a ponta.
 
 ## Desenvolvimento e Validação Local
 
@@ -42,23 +46,87 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Testes unitários
 cargo test --workspace
 
-# Build release (.so) + geração de bindings (Python, Kotlin, Swift) em generated/
+# Build release (.so) + geração de bindings (Go, Python, Kotlin, Swift) em generated/ e go/internal/
 ./scripts/generate-bindings.sh
+
+# Testes do módulo Go (valida cgo + integração real se ../Rhea e ../Tethys estiverem compilados)
+(cd go && go test -v ./...)
 ```
 
-O diretório `generated/` contém os bindings gerados e cópias dos `.so` em `generated/python/` (ignorado pelo `.gitignore`).
+O diretório `generated/` contém os bindings gerados, cópias dos `.so` em `generated/lib/`, `generated/python/` e o módulo Go completo pronto para empacotamento em `generated/go/` (ignorado pelo `.gitignore`).
 
-### Bindings para Go (`uniffi-bindgen-go` / `cgo`)
+### Bindings oficiais para Go (`uniffi-bindgen-go` / `cgo`)
 
-Os arquivos compartilhados `librhea_uniffi.so` e `libtethys_uniffi.so` (em `target/release/` ou em `lib/` nos pacotes da Release) expõem todos os metadados UniFFI para geração de bindings Go via [`uniffi-bindgen-go`](https://github.com/NordSecurity/uniffi-bindgen-go):
+O módulo Go (`go/go.mod`, `github.com/SaturnCreations/Rhea-Tethys-SDK/go`) expõe os pacotes idiomáticos `rhea` e `tethys` sobre os bindings gerados por [`NordSecurity/uniffi-bindgen-go`](https://github.com/NordSecurity/uniffi-bindgen-go) (`crates/uniffi-bindgen-go`).
 
-```bash
-cargo build --release -p rhea-uniffi -p tethys-uniffi
-uniffi-bindgen-go --library target/release/librhea_uniffi.so --out-dir generated/go
-uniffi-bindgen-go --library target/release/libtethys_uniffi.so --out-dir generated/go
+As diretivas `#cgo LDFLAGS` em `go/internal/{rhea,tethys}_uniffi/cgo_linux.go` resolvem automaticamente `librhea_uniffi.so` e `libtethys_uniffi.so` tanto em desenvolvimento local (`target/release` e `target/<triple>/release`) quanto empacotados em release (`go/lib/linux_amd64`, `go/lib/linux_arm64`, `go/lib`, `$ORIGIN` e `$ORIGIN/lib`).
+
+#### Consumo no `Saturn-Suite` (desenvolvimento local ou release)
+
+Em desenvolvimento local no workspace, adicione ao `go.mod` do consumidor:
+
+```go
+require github.com/SaturnCreations/Rhea-Tethys-SDK/go v0.1.0
+
+replace github.com/SaturnCreations/Rhea-Tethys-SDK/go => ../../../Libs/Rhea-Tethys-SDK/go
 ```
 
-Ao compilar serviços Go (como o backend da **Saturn Suite**) em Linux, aponte `CGO_LDFLAGS` / `LD_LIBRARY_PATH` para o diretório com `librhea_uniffi.so` e `libtethys_uniffi.so`.
+Em produção/release, extraia o pacote `rhea-tethys-sdk-vX.Y.Z-<target>.tar.gz` (que contém `go/` com `go/lib/linux_<arch>/*.so`) ou use a tag Git `go/vX.Y.Z` acompanhada das `.so` em `LD_LIBRARY_PATH`, `/usr/lib` ou ao lado do binário (`$ORIGIN` / `$ORIGIN/lib`).
+
+#### Exemplo em Go (`rhea` e `tethys`)
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/SaturnCreations/Rhea-Tethys-SDK/go/rhea"
+	"github.com/SaturnCreations/Rhea-Tethys-SDK/go/tethys"
+)
+
+func strPtr(s string) *string { return &s }
+
+func main() {
+	tc, err := tethys.Connect(tethys.Config{
+		Addr:            "127.0.0.1:7421",
+		ServerPubkeyHex: "<64-hex-chars>",
+		CaPemFile:       strPtr("/etc/tethys/ca.pem"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tc.Close()
+
+	_, err = tc.ExecuteBatch([]string{
+		`create ns "app";`,
+		`use ns "app";`,
+		`define table "users" (id: U64 primary, name: String);`,
+		`insert into "users" (id: U64 = 1u64, name: String = "Alice");`,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	rc, err := rhea.Connect(rhea.Config{
+		Addr:            "127.0.0.1:7420",
+		ServerPubkeyHex: "<64-hex-chars>",
+		CaPemFile:       strPtr("/etc/rhea/ca.pem"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rc.Close()
+
+	// Streaming em disco (zero payload na fronteira cgo, memória constante)
+	up, err := rc.UploadFile("backups/archive.tar.zst", "application/zstd", "/tmp/archive.tar.zst", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("BLAKE3:", up.ContentBlake3Hex)
+}
+```
 
 ## Exemplos em Python
 

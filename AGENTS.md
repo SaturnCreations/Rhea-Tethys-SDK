@@ -30,8 +30,8 @@ Rhea-Tethys-SDK/
 1. **Zero duplicação de protocolo:** nunca reimplemente framing `RTBP v1`, TLS 1.3, handshake Ed25519 ou parsers TSL/RSL aqui; tudo delega para `rhea-client` e `tethys-client`.
 2. **Segurança de memória:** `#![forbid(unsafe_code)]` em `uniffi-bindgen` e nos módulos `runtime.rs`; `#![deny(unsafe_code)]` em `rhea-uniffi` e `tethys-uniffi`, restringindo `#[allow(unsafe_code)]` estritamente às macros geradas pelo `uniffi`.
 3. **Runtime Tokio encapsulado:** cada crate gerencia seu próprio runtime multi-thread via `OnceLock`, oferecendo API segura para chamadas síncronas ou assíncronas via FFI.
-4. **Streaming sem cópia em RAM no Rhea:** `upload_file` e `download_file` recebem apenas caminhos de arquivo e transmitem via `tokio::fs::File` com verificação **BLAKE3** ponta a ponta.
-5. **Bindings Go via UniFFI:** os artefatos `.so` (`librhea_uniffi.so` e `libtethys_uniffi.so`) são publicados em `generated/lib/` para consumo com `uniffi-bindgen-go` (`cgo`) no ecossistema Go (como na **Saturn Suite**), ao lado dos bindings Python, Kotlin e Swift.
+4. **Streaming com memória constante no Rhea:** `upload_file` e `download_file` recebem apenas caminhos de arquivo e transmitem via `tokio::fs::File` com verificação **BLAKE3** ponta a ponta (zero payload na fronteira `cgo`), e `open_upload`/`open_download` (`UploadReader`/`DownloadWriter` em Go) fazem streaming incremental em chunks (`O(chunk_size)`).
+5. **Bindings Go via UniFFI:** o módulo `go/` (`github.com/SaturnCreations/Rhea-Tethys-SDK/go`) expõe os pacotes idiomáticos `rhea` e `tethys` sobre os bindings gerados por `uniffi-bindgen-go` (`cgo`), com `Close()` idempotente que encerra o pool Tokio e libera imediatamente o handle FFI (`Destroy()`), e diretivas `#cgo LDFLAGS` funcionais em dev (`target/release`) e em release (`go/lib/linux_<arch>` / `$ORIGIN`).
 6. **Alvo exclusivo Linux:** `x86_64-unknown-linux-gnu` e `aarch64-unknown-linux-gnu`.
 
 ## Comandos Essenciais
@@ -41,12 +41,11 @@ Rhea-Tethys-SDK/
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Build release (.so) e geração dos bindings em generated/
+# Build release (.so) e geração dos bindings (Go, Python, Kotlin, Swift)
 ./scripts/generate-bindings.sh
 
-# Geração de bindings Go (com uniffi-bindgen-go instalado no PATH)
-uniffi-bindgen-go --library target/release/librhea_uniffi.so --out-dir generated/go
-uniffi-bindgen-go --library target/release/libtethys_uniffi.so --out-dir generated/go
+# Testes do módulo Go (unitários + integração real se ../Rhea e ../Tethys existirem)
+(cd go && go test -v ./...)
 ```
 
 ## Releases (GitHub Actions)
